@@ -153,6 +153,17 @@ outer:
 			return 0, err
 		}
 
+		if string(header[4:]) == "free" || string(header[4:]) == "sidx" {
+			size := int64(binary.BigEndian.Uint32(header[:4]))
+			if size < 8 || size > fileEnd-moofPos {
+				break
+			}
+			moofPos += size
+			if _, err = r.Seek(moofPos, io.SeekStart); err != nil {
+				return 0, err
+			}
+			continue
+		}
 		if string(header[4:]) != "moof" {
 			return 0, fmt.Errorf("moof box not found")
 		}

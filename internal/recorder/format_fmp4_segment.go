@@ -129,10 +129,15 @@ type formatFMP4Segment struct {
 	curPart        *formatFMP4Part
 	endDTS         time.Duration
 	nextPartNumber uint32
+	index          *segmentIndex
+	failed         bool
 }
 
 func (s *formatFMP4Segment) initialize() {
 	s.endDTS = s.startDTS
+	if os.Getenv("APEX_FMP4_SIDX") == "1" && s.f.ri.partDuration > 0 {
+		s.index = newSegmentIndex(s.f.tracks, s.f.ri.segmentDuration, s.f.ri.partDuration)
+	}
 }
 
 func (s *formatFMP4Segment) close() error {
@@ -147,7 +152,13 @@ func (s *formatFMP4Segment) close() error {
 
 		// write overall duration in the header to speed up the playback server
 		duration := s.endDTS - s.startDTS
-		err2 := writeDuration(s.fi, duration)
+		if err == nil && !s.failed && s.index != nil {
+			err = s.index.finish(s.fi, func(reason string) { s.f.ri.Log(logger.Warn, "recording %s: %s", s.path, reason) })
+		}
+		var err2 error
+		if err == nil && !s.failed {
+			err2 = writeDuration(s.fi, duration)
+		}
 		if err == nil {
 			err = err2
 		}
@@ -157,7 +168,7 @@ func (s *formatFMP4Segment) close() error {
 			err = err2
 		}
 
-		if err2 == nil {
+		if err == nil && !s.failed {
 			s.f.ri.onSegmentComplete(s.path, duration)
 		}
 	}
@@ -194,10 +205,28 @@ func (s *formatFMP4Segment) closeCurPart() error {
 			return err
 		}
 
+		if s.index != nil {
+			if err = s.index.reserve(fi); err != nil {
+				fi.Close()
+				return err
+			}
+		}
 		s.fi = fi
 	}
 
-	return s.curPart.close(s.fi)
+	if err := s.curPart.close(s.fi); err != nil {
+		s.failed = true
+		return err
+	}
+	if s.index != nil {
+		end, err := s.fi.Seek(0, io.SeekCurrent)
+		if err != nil {
+			s.failed = true
+			return err
+		}
+		s.index.add(s.curPart, end)
+	}
+	return nil
 }
 
 func (s *formatFMP4Segment) write(track *formatFMP4Track, sample *formatFMP4Sample, dts time.Duration) error {
@@ -215,7 +244,7 @@ func (s *formatFMP4Segment) write(track *formatFMP4Track, sample *formatFMP4Samp
 		}
 		s.curPart.initialize()
 		s.nextPartNumber++
-	} else if s.curPart.duration() >= s.f.ri.partDuration {
+	} else if s.shouldCut(track, sample, dts) {
 		err := s.closeCurPart()
 		s.curPart = nil
 
@@ -234,4 +263,21 @@ func (s *formatFMP4Segment) write(track *formatFMP4Track, sample *formatFMP4Samp
 	}
 
 	return s.curPart.write(track, sample, dts)
+}
+
+func (s *formatFMP4Segment) shouldCut(t *formatFMP4Track, v *formatFMP4Sample, dts time.Duration) bool {
+	p := s.curPart
+	target := s.f.ri.partDuration
+	if s.index == nil || !s.f.hasVideo {
+		return p.duration() >= target
+	}
+	// Cut immediately before the incoming random-access sample. Bound the
+	// wait if the camera stops producing IDRs or approaches the size limit.
+	if t.initTrack.Codec.IsVideo() && !v.IsNonSyncSample {
+		pt := p.partTracks[t]
+		if dts-p.startDTS >= target || (pt != nil && len(pt.Samples) > 0 && pt.Samples[0].IsNonSyncSample) {
+			return true
+		}
+	}
+	return p.duration() >= target+min(target, 5*time.Second) || p.size+uint64(len(v.Payload)) > uint64(p.maxPartSize)
 }

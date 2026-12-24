@@ -232,6 +232,17 @@ func segmentFMP4ReadDurationFromParts(
 			break
 		}
 
+		if string(buf[4:]) == "free" || string(buf[4:]) == "sidx" {
+			size := int64(binary.BigEndian.Uint32(buf[:4]))
+			if size < 8 || size > fileEnd-moofPos {
+				break
+			}
+			moofPos += size
+			if _, err = r.Seek(moofPos, io.SeekStart); err != nil {
+				return 0, err
+			}
+			continue
+		}
 		if !bytes.Equal(buf[4:], []byte{'m', 'o', 'o', 'f'}) {
 			break
 		}
